@@ -729,10 +729,13 @@ def _acquire_single_instance_lock(conf) -> None:
             except OSError:
                 pass
             _INSTANCE_LOCK_FDS.append(fd)
-        except (BlockingIOError, OSError):
+        except BlockingIOError:
             os.close(fd)
             print(f"[!] Movie_Data_Capture is already running (locked on '{lock_path}'), exiting.")
             os._exit(0)
+        except OSError:
+            # 文件系统不支持 flock(如 smbfs 上的目录),跳过该锁
+            os.close(fd)
 
     if os.environ.get('MDC_ENTRYPOINT_LOCKED') != '1':
         ro_targets = []
@@ -752,10 +755,12 @@ def _acquire_single_instance_lock(conf) -> None:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 _INSTANCE_LOCK_FDS.append(fd)
-            except (BlockingIOError, OSError):
+            except BlockingIOError:
                 os.close(fd)
                 print(f"[!] Movie_Data_Capture is already running (locked on '{target}'), exiting.")
                 os._exit(0)
+            except OSError:
+                os.close(fd)
 
 
 if __name__ == '__main__':

@@ -8,7 +8,7 @@ import importlib
 from pathlib import Path
 from PIL import Image
 import shutil
-from adc_function import is_valid_image_file
+from adc_function import is_valid_image_file, file_not_exist_or_empty
 
 
 def face_crop_width(filename, width, height):

@@ -3,6 +3,8 @@ import pathlib
 import re
 import shutil
 import sys
+import time
+import unicodedata
 from enum import IntEnum
 from dataclasses import dataclass
 from typing import Tuple, Optional
@@ -405,6 +407,75 @@ def small_cover_check(path, filename, cover_small, movie_path, json_headers=None
         print('[+]Image Downloaded! ' + full_filepath.name)
 
 
+def _match_dir_entry(parent, name):
+    """在parent目录中查找与name匹配的条目，先字节精确匹配，再按NFC/NFD规范化形式匹配。
+    返回磁盘上实际存在的名字，找不到返回None。"""
+    try:
+        entries = os.listdir(parent)
+    except OSError:
+        return None
+    if name in entries:
+        return name
+    nfc = unicodedata.normalize('NFC', name)
+    nfd = unicodedata.normalize('NFD', name)
+    nfd_hit = None
+    for entry in entries:
+        if entry == nfc:
+            return entry
+        if entry == nfd and nfd_hit is None:
+            nfd_hit = entry
+    return nfd_hit
+
+
+def resolve_on_disk_path(path):
+    """将路径中的每一级解析为磁盘上实际存在的字节形式。
+
+    SMB等网络文件系统把NFC/NFD Unicode形式当作不同名字：字节精确查找会错过
+    已存在的另一种规范化形式，而重新创建它又因服务器将两种形式视作同名而冲突
+    (EEXIST)，导致其下的目录永远无法创建(ENOENT)。且macOS smbfs客户端的stat缓存
+    使exists/isdir的结果随缓存冷热而波动，因此这里只以listdir返回的真实字节
+    形式为准逐级比对：已存在的层级沿用磁盘上的实际字节形式；不存在的层级规范化
+    为NFD(macOS网络卷的惯例形式)，使后续创建和使用保持一致。
+    """
+    if not path or path.isascii():
+        return path
+    parts = pathlib.PurePath(os.path.normpath(path)).parts
+    if os.path.isabs(path):
+        current, components = parts[0], parts[1:]
+    else:
+        current, components = '.', parts
+    missing = False
+    for comp in components:
+        if comp in ('', '.'):
+            continue
+        # ASCII没有规范化歧义，磁盘形式即输入形式，无需扫描
+        if comp.isascii() and not missing:
+            current = os.path.join(current, comp)
+            continue
+        if missing:
+            current = os.path.join(current, unicodedata.normalize('NFD', comp))
+            continue
+        actual = _match_dir_entry(current, comp)
+        if actual is not None:
+            current = os.path.join(current, actual)
+        else:
+            current = os.path.join(current, unicodedata.normalize('NFD', comp))
+            missing = True
+    return current
+
+
+def _makedirs_with_retry(path, attempts=3):
+    for attempt in range(attempts):
+        try:
+            os.makedirs(path, exist_ok=True)
+            return
+        except OSError as err:
+            if attempt + 1 >= attempts:
+                raise
+            print(f"[!]Create folder failed, retrying ({attempt + 1}/{attempts - 1}): {err}")
+            time.sleep(0.2 * (attempt + 1))
+
+
 def create_folder(json_data):  # 创建文件夹
     title, studio, year, outline, runtime, director, actor_photo, release, number, cover, trailer, website, series, label = get_info(
         json_data)
@@ -421,18 +492,19 @@ def create_folder(json_data):  # 创建文件夹
         location_rule = location_rule.replace(title, shorttitle)
     # 当演员为空时，location_rule被计算为'/number'绝对路径，导致路径连接忽略第一个路径参数，因此添加./使其始终为相对路径
     path = os.path.join(success_folder, f'./{location_rule.strip()}')
-    if not os.path.exists(path):
+    path = escape_path(path, conf.escape_literals())
+    try:
+        path = resolve_on_disk_path(path)
+        _makedirs_with_retry(path)
+    except OSError:
+        path = success_folder + '/' + location_rule.replace('/[' + number + ')-' + title, "/number")
         path = escape_path(path, conf.escape_literals())
         try:
-            os.makedirs(path)
-        except:
-            path = success_folder + '/' + location_rule.replace('/[' + number + ')-' + title, "/number")
-            path = escape_path(path, conf.escape_literals())
-            try:
-                os.makedirs(path)
-            except:
-                print(f"[-]Fatal error! Can not make folder '{path}'")
-                os._exit(0)
+            path = resolve_on_disk_path(path)
+            _makedirs_with_retry(path)
+        except OSError as err:
+            print(f"[-]Fatal error! Can not make folder '{path}': {err}")
+            raise
 
     return os.path.normpath(path)
 
